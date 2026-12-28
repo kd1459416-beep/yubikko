@@ -27,6 +27,8 @@ h1{font-size:clamp(24px,4vw,34px);line-height:1.1;margin:4px 0 4px;font-weight:8
 .caption b{flex:none;background:var(--red);color:#fff;border-radius:99px;padding:2px 12px;white-space:nowrap;font-size:14px}
 .caption span{font-size:18px}
 .caption small{margin-left:auto;color:var(--muted);white-space:nowrap}
+.heard{margin:6px 4px 0;font-size:14px;color:var(--muted);min-height:1.5em}
+.heard::before{content:"聞きとり中：";font-weight:800;color:var(--red)}
 .bar{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 button,select{font:inherit;font-size:16px;min-height:44px;padding:0 16px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
 button.main{background:var(--red);border-color:var(--red);color:#fff;font-weight:800}
@@ -49,11 +51,12 @@ textarea{width:100%;min-height:300px;font:15px/1.7 "M PLUS Rounded 1c",monospace
 <body>
 <div class="wrap">
   <h1>ゆびっこ劇場</h1>
-  <p class="sub">指を立てると、その指に物語のキャラクターが乗ります。両手で遊べます。「つぎへ」で物語が進みます。</p>
+  <p class="sub">指を立てると、その指に物語のキャラクターが乗ります。両手で遊べます。「つぎへ」か、「声で進める」をONにしてセリフを読むと物語が進みます。</p>
 
   <div class="stage" id="stage"><canvas id="cv"></canvas><div class="status" id="status"></div></div>
 
   <div class="caption" aria-live="polite"><b id="who">ナレーション</b><span id="line"></span><small id="pos"></small></div>
+  <p class="heard" id="heard" hidden></p>
 
   <div class="bar">
     <button id="prev" aria-label="前のセリフ">◀ もどる</button>
@@ -61,6 +64,7 @@ textarea{width:100%;min-height:300px;font:15px/1.7 "M PLUS Rounded 1c",monospace
     <button id="camBtn">カメラで遊ぶ</button>
     <button id="touchBtn" class="on">指でうごかす</button>
     <select id="preset" aria-label="物語をえらぶ"></select>
+    <button id="voiceBtn" aria-pressed="false">声で進める</button>
     <button id="swap" aria-pressed="false">左右を入れかえる</button>
     <select id="view" aria-label="カメラ映像の見せ方">
       <option value="video">映像：そのまま</option>
@@ -88,7 +92,7 @@ textarea{width:100%;min-height:300px;font:15px/1.7 "M PLUS Rounded 1c",monospace
   </details>
 
   <p class="note">
-    カメラの映像は、この端末のブラウザの中だけで処理しています。映像を送信したり保存したりすることはありません（手の検出モデルの読み込みのみ、Googleのサーバーに接続します）。<br>
+    カメラの映像は、この端末のブラウザの中だけで処理しています。映像を送信したり保存したりすることはありません（手の検出モデルの読み込みのみ、Googleのサーバーに接続します）。「声で進める」をONにしたときだけ、音声認識のために声がブラウザの提供元（ChromeならGoogle）のサーバーに送られます。<br>
     収録している物語は、昔話のあらすじをもとに書き下ろしたオリジナルです。自分で物語を作るときも、市販の絵本の文章や絵はそのまま使わないでください。
   </p>
   <div class="foot">
@@ -340,6 +344,7 @@ function layoutTouch(){
 }
 // 今のセリフまでに「話した」か「登場:」したキャラだけを、指ごとに1人ずつ出す
 let visible = [], slotW = 200;
+const HOLD_MS = 2500; // 手が見えなくなってから人形が消えるまでの時間
 function updateVisible(){
   const byFinger = {}, firstAt = c => { const k = lines.findIndex(l => l.who === c.name || (l.enter||[]).includes(c.name)); return k < 0 ? 1e9 : k; };
   for (const c of chars){ const cur = byFinger[c.finger]; if (!cur || firstAt(c) < firstAt(cur)) byFinger[c.finger] = c; }
@@ -360,6 +365,7 @@ function updateVisible(){
 function showLine(){
   const l = lines[idx];
   $("who").textContent = l.who; $("line").textContent = l.text;
+  voiceAcc = ""; // セリフが変わったら、聞きとった文をリセット
   $("pos").textContent = (idx+1) + " / " + lines.length;
   const sc = l.scene || "そと";
   if (sc !== curScene){ prevScene = curScene; curScene = sc; changeAt = performance.now(); }
@@ -728,7 +734,10 @@ function frame(now){
     if (mode === "cam"){
       const f = FINGERS[c.f], hand = hands[c.hand];
       if (hand){ const tp = hand[f.tip], bp = hand[f.base], rf = hand[f.ref];
-        up = d(tp,rf) > d(bp,rf)*1.12; base = bp; tip = tp; } else up = false;
+        up = d(tp,rf) > d(bp,rf)*1.12; base = bp; tip = tp; if (up) c.lastSeen = now; }
+      // 手がカメラから外れたときは、すぐ消さずに少しの間その場に残す（ボタンを押しに行く間など）
+      else if (c.shown && now - (c.lastSeen||0) < HOLD_MS){ up = true; tip = c.tip; base = c.base; }
+      else up = false;
     } else { up = true; tip = {x:c.tx, y:c.ty}; base = {x:c.tx + Math.sin(t*1.3+c.i)*L*.08, y:c.ty + L}; }
     if (up && !c.shown){ c.shown = true; c.appear = now; c.tip = {...tip}; c.base = {...base}; }
     if (!up){ c.shown = false; continue; }
@@ -736,7 +745,10 @@ function frame(now){
     c.tip.x += (tip.x-c.tip.x)*k; c.tip.y += (tip.y-c.tip.y)*k; c.base.x += (base.x-c.base.x)*k; c.base.y += (base.y-c.base.y)*k;
     // 指の長さに合わせつつ、小さくなりすぎないように
     const dx = c.tip.x-c.base.x, dy = c.tip.y-c.base.y, ln = Math.hypot(dx,dy)||1, want = mode === "cam" ? Math.max(ln, Math.min(W,H)*.1) : ln;
+    const gone = mode === "cam" && !hands[c.hand] ? now - (c.lastSeen||0) : 0;
+    ctx.save(); ctx.globalAlpha = gone > HOLD_MS - 700 ? Math.max(0, (HOLD_MS - gone)/700) : 1;
     puppet(c, {x:c.tip.x - dx/ln*want, y:c.tip.y - dy/ln*want}, c.tip, t, now);
+    ctx.restore();
   }
   if (mode === "cam" && landmarker && !Object.keys(hands).length){ ctx.fillStyle="#fffc"; ctx.font = `800 ${Math.max(14,W*.025)}px "M PLUS Rounded 1c"`; ctx.textAlign="center"; ctx.fillText("手を見せてね", W/2, H*.5); }
   curtains();
@@ -760,6 +772,57 @@ $("preset").innerHTML = Object.keys(PRESETS).map(k => `<option>${k}</option>`).j
 $("src").value = saved || PRESETS["ももたろう"];
 if (saved) $("preset").value = "__mine";
 $("preset").onchange = e => { if (e.target.value.startsWith("__")) return; $("src").value = PRESETS[e.target.value]; load($("src").value); };
+/* ---------- 声で進める（セリフを読んだら次へ） ---------- */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, voiceOn = false, voiceAcc = "", lastAdvance = 0;
+// 比べやすいように、空白・記号を消して、カタカナをひらがなにそろえる
+const norm = str => str.replace(/[\s、。，．,.！？!?…「」『』（）()〜~ー・]/g, "")
+  .replace(/[\u30a1-\u30f6]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0x60));
+// 聞きとった文が、セリフの文字をどれだけ順番どおりに含んでいるか（0〜1）
+function coverage(heardText, target){
+  const m = heardText.length, n = target.length; if (!n) return 1;
+  let prev = new Array(n+1).fill(0);
+  for (let i=1;i<=m;i++){ const cur = [0]; for (let j=1;j<=n;j++) cur[j] = heardText[i-1] === target[j-1] ? prev[j-1]+1 : Math.max(prev[j], cur[j-1]); prev = cur; }
+  return prev[n] / n;
+}
+function onHeard(text, isFinal){
+  const said = norm(voiceAcc + text), target = norm(lines[idx].text);
+  $("heard").textContent = voiceAcc + text;
+  if (isFinal) voiceAcc += text;
+  if (performance.now() - lastAdvance < 900) return;
+  // 「つぎ」「もどる」だけ言ったときは、そのまま進む・戻る
+  const word = norm(text);
+  if (isFinal && /^(つぎ|次|つぎへ|次へ)$/.test(word)){ lastAdvance = performance.now(); step(1); return; }
+  if (isFinal && /^(もどる|戻る)$/.test(word)){ lastAdvance = performance.now(); step(-1); return; }
+  // セリフをほぼ読み終えたら次へ。漢字で聞きとられることもあるので、話し終わったときは長さでも判断する
+  const cov = coverage(said, target);
+  const done = cov >= .75 || (isFinal && (cov >= .4 || said.length >= target.length * .55));
+  if (done && said.length >= Math.min(2, target.length)){
+    lastAdvance = performance.now();
+    if (idx < lines.length - 1) step(1); else { status("おしまい！"); setTimeout(() => status(""), 2500); }
+  }
+}
+function startVoice(){
+  if (!SR){ status("このブラウザは音声認識に対応していません。Chromeで開いてください。"); return false; }
+  rec = new SR(); rec.lang = "ja-JP"; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = e => { for (let i=e.resultIndex; i<e.results.length; i++){ const r = e.results[i]; onHeard(r[0].transcript, r.isFinal); } };
+  rec.onerror = e => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed"){ status("マイクが使えませんでした。ブラウザの設定でマイクを許可してください。"); setVoice(false); }
+  };
+  rec.onend = () => { if (voiceOn) try { rec.start(); } catch(err){} }; // 少し黙ると止まるので、ONの間は聞き直す
+  try { rec.start(); } catch(err){ return false; }
+  return true;
+}
+function setVoice(on){
+  voiceOn = on;
+  if (on && !startVoice()) voiceOn = false;
+  if (!voiceOn && rec){ rec.onend = null; try { rec.stop(); } catch(err){} rec = null; }
+  $("voiceBtn").classList.toggle("on", voiceOn); $("voiceBtn").setAttribute("aria-pressed", voiceOn);
+  $("heard").hidden = !voiceOn; $("heard").textContent = "";
+  if (voiceOn){ status("セリフを声に出して読むと、次に進みます（「つぎ」「もどる」でもOK）"); setTimeout(() => status(""), 4000); }
+}
+$("voiceBtn").onclick = () => setVoice(!voiceOn);
+
 /* ---------- 台本の共有 ---------- */
 // 台本を圧縮して、URLの #story= のあとに入れる（サーバーには何も送らない）
 const b64u = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
